@@ -1,0 +1,569 @@
+
+// ==================== AccountController.cs ====================
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
+using SmartCampusPortal.Data;
+using SmartCampusPortal.Models;
+using SmartCampusPortal.Services;
+
+namespace SmartCampusPortal.Controllers;
+
+public class AccountController : Controller
+{
+    private readonly CampusDbContext _db;
+    public AccountController(CampusDbContext db) => _db = db;
+
+    [HttpGet]
+    public IActionResult Register() => View();
+
+    [HttpPost]
+    [ValidateAntiForgeryToken]
+    public async Task<IActionResult> Register(RegisterViewModel model)
+    {
+        if (!ModelState.IsValid) return View(model);
+        var email = model.Email.Trim().ToLower();
+        if (await _db.Users.AnyAsync(u => u.Email == email))
+        {
+            ModelState.AddModelError("Email", "This email is already registered.");
+            return View(model);
+        }
+        var user = new PortalUser
+        {
+            FullName = model.FullName.Trim(),
+            Email = email,
+            PasswordHash = PasswordService.Hash(model.Password),
+            StudentNumber = model.StudentNumber.Trim(),
+            Role = "Student"
+        };
+        _db.Users.Add(user);
+        await _db.SaveChangesAsync();
+        SetSession(user);
+        return RedirectToAction("Index", "Student");
+    }
+
+    [HttpGet]
+    public IActionResult Login() => View();
+
+    [HttpPost]
+    [ValidateAntiForgeryToken]
+    public async Task<IActionResult> Login(LoginViewModel model)
+    {
+        if (!ModelState.IsValid) return View(model);
+        var user = await _db.Users.FirstOrDefaultAsync(u => u.Email == model.Email.Trim().ToLower());
+        if (user == null || !PasswordService.Verify(model.Password, user.PasswordHash))
+        {
+            ModelState.AddModelError("", "Invalid email or password.");
+            return View(model);
+        }
+        SetSession(user);
+        return RedirectToAction("Index", user.Role == "Admin" ? "Admin" : "Student");
+    }
+
+    public IActionResult Logout()
+    {
+        HttpContext.Session.Clear();
+        return RedirectToAction("Index", "Home");
+    }
+
+    private void SetSession(PortalUser user)
+    {
+        HttpContext.Session.SetInt32("UserId", user.Id);
+        HttpContext.Session.SetString("UserName", user.FullName);
+        HttpContext.Session.SetString("UserRole", user.Role);
+    }
+}
+
+// ==================== AdminController.cs ====================
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
+using SmartCampusPortal.Data;
+using SmartCampusPortal.Models;
+
+namespace SmartCampusPortal.Controllers;
+
+public class AdminController : Controller
+{
+    private readonly CampusDbContext _db;
+    public AdminController(CampusDbContext db) => _db = db;
+    private bool IsAdmin => HttpContext.Session.GetString("UserRole") == "Admin";
+
+    public async Task<IActionResult> Index()
+    {
+        if (!IsAdmin) return RedirectToAction("Login", "Account");
+        ViewBag.Total = await _db.ServiceRequests.CountAsync();
+        ViewBag.Pending = await _db.ServiceRequests.CountAsync(r => r.Status == "Pending");
+        ViewBag.Completed = await _db.ServiceRequests.CountAsync(r => r.Status == "Completed");
+        return View(await _db.ServiceRequests.OrderByDescending(r => r.CreatedOn).ToListAsync());
+    }
+
+    [HttpPost]
+    [ValidateAntiForgeryToken]
+    public async Task<IActionResult> UpdateStatus(int id, string status, string? remark)
+    {
+        if (!IsAdmin) return RedirectToAction("Login", "Account");
+        var request = await _db.ServiceRequests.FindAsync(id);
+        if (request == null) return NotFound();
+        if (new[] { "Pending", "In Progress", "Completed" }.Contains(status))
+        {
+            request.Status = status;
+            request.AdminRemark = remark;
+            await _db.SaveChangesAsync();
+        }
+        return RedirectToAction(nameof(Index));
+    }
+
+    [HttpGet]
+    public IActionResult CreateNotice()
+    {
+        if (!IsAdmin) return RedirectToAction("Login", "Account");
+        return View();
+    }
+
+    [HttpPost]
+    [ValidateAntiForgeryToken]
+    public async Task<IActionResult> CreateNotice(CampusNotice notice)
+    {
+        if (!IsAdmin) return RedirectToAction("Login", "Account");
+        if (!ModelState.IsValid) return View(notice);
+        notice.PostedOn = DateTime.UtcNow;
+        _db.Notices.Add(notice);
+        await _db.SaveChangesAsync();
+        return RedirectToAction(nameof(Index));
+    }
+}
+
+// ==================== HomeController.cs ====================
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
+using SmartCampusPortal.Data;
+
+namespace SmartCampusPortal.Controllers;
+
+public class HomeController : Controller
+{
+    private readonly CampusDbContext _db;
+    public HomeController(CampusDbContext db) => _db = db;
+
+    public async Task<IActionResult> Index()
+    {
+        ViewBag.Notices = await _db.Notices.OrderByDescending(n => n.PostedOn).Take(4).ToListAsync();
+        return View();
+    }
+    public IActionResult Error() => View();
+}
+
+// ==================== StudentController.cs ====================
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
+using SmartCampusPortal.Data;
+using SmartCampusPortal.Models;
+
+namespace SmartCampusPortal.Controllers;
+
+public class StudentController : Controller
+{
+    private readonly CampusDbContext _db;
+    public StudentController(CampusDbContext db) => _db = db;
+    private int? CurrentUserId => HttpContext.Session.GetInt32("UserId");
+
+    public async Task<IActionResult> Index()
+    {
+        if (CurrentUserId == null || HttpContext.Session.GetString("UserRole") != "Student")
+            return RedirectToAction("Login", "Account");
+        ViewBag.Total = await _db.ServiceRequests.CountAsync(r => r.UserId == CurrentUserId);
+        ViewBag.Pending = await _db.ServiceRequests.CountAsync(r => r.UserId == CurrentUserId && r.Status == "Pending");
+        ViewBag.Completed = await _db.ServiceRequests.CountAsync(r => r.UserId == CurrentUserId && r.Status == "Completed");
+        ViewBag.Notices = await _db.Notices.OrderByDescending(n => n.PostedOn).Take(3).ToListAsync();
+        return View();
+    }
+
+    [HttpGet]
+    public IActionResult CreateRequest()
+    {
+        if (CurrentUserId == null) return RedirectToAction("Login", "Account");
+        return View();
+    }
+
+    [HttpPost]
+    [ValidateAntiForgeryToken]
+    public async Task<IActionResult> CreateRequest(RequestViewModel model)
+    {
+        if (CurrentUserId == null) return RedirectToAction("Login", "Account");
+        if (!ModelState.IsValid) return View(model);
+        _db.ServiceRequests.Add(new ServiceRequest
+        {
+            UserId = CurrentUserId.Value,
+            Title = model.Title,
+            Category = model.Category,
+            Description = model.Description
+        });
+        await _db.SaveChangesAsync();
+        TempData["Message"] = "Your service request has been submitted.";
+        return RedirectToAction(nameof(MyRequests));
+    }
+
+    public async Task<IActionResult> MyRequests()
+    {
+        if (CurrentUserId == null) return RedirectToAction("Login", "Account");
+        var requests = await _db.ServiceRequests.Where(r => r.UserId == CurrentUserId).OrderByDescending(r => r.CreatedOn).ToListAsync();
+        return View(requests);
+    }
+
+    public async Task<IActionResult> Notices()
+    {
+        if (CurrentUserId == null) return RedirectToAction("Login", "Account");
+        return View(await _db.Notices.OrderByDescending(n => n.PostedOn).ToListAsync());
+    }
+}
+
+// ==================== CampusDbContext.cs ====================
+using Microsoft.EntityFrameworkCore;
+using SmartCampusPortal.Models;
+
+namespace SmartCampusPortal.Data;
+
+public class CampusDbContext : DbContext
+{
+    public CampusDbContext(DbContextOptions<CampusDbContext> options) : base(options) { }
+    public DbSet<PortalUser> Users => Set<PortalUser>();
+    public DbSet<ServiceRequest> ServiceRequests => Set<ServiceRequest>();
+    public DbSet<CampusNotice> Notices => Set<CampusNotice>();
+}
+
+// ==================== DbSeeder.cs ====================
+using SmartCampusPortal.Models;
+using SmartCampusPortal.Services;
+
+namespace SmartCampusPortal.Data;
+
+public static class DbSeeder
+{
+    public static void Seed(CampusDbContext db)
+    {
+        if (!db.Users.Any())
+        {
+            db.Users.AddRange(
+                new PortalUser { FullName = "Campus Administrator", Email = "admin@campus.com", PasswordHash = PasswordService.Hash("Admin@123"), Role = "Admin", StudentNumber = "ADMIN" },
+                new PortalUser { FullName = "Jayanth", Email = "student@campus.com", PasswordHash = PasswordService.Hash("Student@123"), Role = "Student", StudentNumber = "STU001" }
+            );
+        }
+        if (!db.Notices.Any())
+        {
+            db.Notices.AddRange(
+                new CampusNotice { Title = "Welcome to Smart Campus", Message = "Use this portal to submit and track campus service requests.", PostedOn = DateTime.UtcNow },
+                new CampusNotice { Title = "Library Timings", Message = "The library is open from 9:00 AM to 6:00 PM on working days.", PostedOn = DateTime.UtcNow }
+            );
+        }
+        db.SaveChanges();
+    }
+}
+
+// ==================== CampusNotice.cs ====================
+using System.ComponentModel.DataAnnotations;
+
+namespace SmartCampusPortal.Models;
+
+public class CampusNotice
+{
+    public int Id { get; set; }
+    [Required, StringLength(120)]
+    public string Title { get; set; } = "";
+    [Required, StringLength(1000)]
+    public string Message { get; set; } = "";
+    public DateTime PostedOn { get; set; } = DateTime.UtcNow;
+}
+
+// ==================== PortalUser.cs ====================
+using System.ComponentModel.DataAnnotations;
+
+namespace SmartCampusPortal.Models;
+
+public class PortalUser
+{
+    public int Id { get; set; }
+    [Required, StringLength(80)]
+    public string FullName { get; set; } = "";
+    [Required, EmailAddress, StringLength(120)]
+    public string Email { get; set; } = "";
+    [Required]
+    public string PasswordHash { get; set; } = "";
+    [Required]
+    public string Role { get; set; } = "Student";
+    [StringLength(30)]
+    public string StudentNumber { get; set; } = "";
+}
+
+// ==================== ServiceRequest.cs ====================
+using System.ComponentModel.DataAnnotations;
+
+namespace SmartCampusPortal.Models;
+
+public class ServiceRequest
+{
+    public int Id { get; set; }
+    public int UserId { get; set; }
+    [Required, StringLength(100)]
+    public string Title { get; set; } = "";
+    [Required]
+    public string Category { get; set; } = "Maintenance";
+    [Required, StringLength(1000)]
+    public string Description { get; set; } = "";
+    public string Status { get; set; } = "Pending";
+    public DateTime CreatedOn { get; set; } = DateTime.UtcNow;
+    public string? AdminRemark { get; set; }
+}
+
+// ==================== ViewModels.cs ====================
+using System.ComponentModel.DataAnnotations;
+
+namespace SmartCampusPortal.Models;
+
+public class RegisterViewModel
+{
+    [Required, StringLength(80)]
+    public string FullName { get; set; } = "";
+    [Required, EmailAddress]
+    public string Email { get; set; } = "";
+    [Required, MinLength(8), DataType(DataType.Password)]
+    public string Password { get; set; } = "";
+    [Required]
+    public string StudentNumber { get; set; } = "";
+}
+
+public class LoginViewModel
+{
+    [Required, EmailAddress]
+    public string Email { get; set; } = "";
+    [Required, DataType(DataType.Password)]
+    public string Password { get; set; } = "";
+}
+
+public class RequestViewModel
+{
+    [Required, StringLength(100)]
+    public string Title { get; set; } = "";
+    [Required]
+    public string Category { get; set; } = "Maintenance";
+    [Required, StringLength(1000)]
+    public string Description { get; set; } = "";
+}
+
+// ==================== PasswordService.cs ====================
+using System.Security.Cryptography;
+
+namespace SmartCampusPortal.Services;
+
+public static class PasswordService
+{
+    public static string Hash(string password)
+    {
+        byte[] salt = RandomNumberGenerator.GetBytes(16);
+        byte[] hash = Rfc2898DeriveBytes.Pbkdf2(password, salt, 100_000, HashAlgorithmName.SHA256, 32);
+        return $"{Convert.ToBase64String(salt)}.{Convert.ToBase64String(hash)}";
+    }
+
+    public static bool Verify(string password, string stored)
+    {
+        var parts = stored.Split('.');
+        if (parts.Length != 2) return false;
+        try
+        {
+            byte[] salt = Convert.FromBase64String(parts[0]);
+            byte[] expected = Convert.FromBase64String(parts[1]);
+            byte[] actual = Rfc2898DeriveBytes.Pbkdf2(password, salt, 100_000, HashAlgorithmName.SHA256, expected.Length);
+            return CryptographicOperations.FixedTimeEquals(actual, expected);
+        }
+        catch { return false; }
+    }
+}
+
+// ==================== Views/Account/Login.cshtml ====================
+@model LoginViewModel
+@{ ViewData["Title"] = "Login"; }
+<div class="form-card">
+<h2>Portal Login</h2><p class="text-secondary">Sign in as a student or administrator.</p>
+<form asp-action="Login" method="post">
+    <div asp-validation-summary="ModelOnly" class="text-danger"></div>
+    <div class="mb-3"><label asp-for="Email" class="form-label"></label><input asp-for="Email" class="form-control" /><span asp-validation-for="Email" class="text-danger"></span></div>
+    <div class="mb-3"><label asp-for="Password" class="form-label"></label><input asp-for="Password" class="form-control" /><span asp-validation-for="Password" class="text-danger"></span></div>
+    <button class="btn btn-primary w-100">Login</button>
+</form>
+<hr><small class="text-secondary">Demo student: student@campus.com / Student@123<br>Demo admin: admin@campus.com / Admin@123</small>
+</div>
+@section Scripts { <partial name="_ValidationScriptsPartial" /> }
+
+// ==================== Views/Account/Register.cshtml ====================
+@model RegisterViewModel
+@{ ViewData["Title"] = "Student Registration"; }
+<div class="form-card">
+<h2>Student Registration</h2><p class="text-secondary">Create your campus portal account.</p>
+<form asp-action="Register" method="post">
+    <div asp-validation-summary="ModelOnly" class="text-danger"></div>
+    <div class="mb-3"><label asp-for="FullName" class="form-label"></label><input asp-for="FullName" class="form-control" /><span asp-validation-for="FullName" class="text-danger"></span></div>
+    <div class="mb-3"><label asp-for="StudentNumber" class="form-label">Student ID</label><input asp-for="StudentNumber" class="form-control" /><span asp-validation-for="StudentNumber" class="text-danger"></span></div>
+    <div class="mb-3"><label asp-for="Email" class="form-label"></label><input asp-for="Email" class="form-control" /><span asp-validation-for="Email" class="text-danger"></span></div>
+    <div class="mb-3"><label asp-for="Password" class="form-label"></label><input asp-for="Password" class="form-control" /><span asp-validation-for="Password" class="text-danger"></span></div>
+    <button class="btn btn-primary w-100">Register</button>
+</form></div>
+@section Scripts { <partial name="_ValidationScriptsPartial" /> }
+
+// ==================== Views/Admin/CreateNotice.cshtml ====================
+@model CampusNotice
+@{ ViewData["Title"] = "Post Notice"; }
+<div class="form-card"><h2>Post Campus Notice</h2>
+<form asp-action="CreateNotice" method="post">
+<div asp-validation-summary="ModelOnly" class="text-danger"></div>
+<div class="mb-3"><label asp-for="Title" class="form-label"></label><input asp-for="Title" class="form-control" /><span asp-validation-for="Title" class="text-danger"></span></div>
+<div class="mb-3"><label asp-for="Message" class="form-label"></label><textarea asp-for="Message" class="form-control" rows="5"></textarea><span asp-validation-for="Message" class="text-danger"></span></div>
+<button class="btn btn-primary">Publish Notice</button><a class="btn btn-outline-secondary ms-2" asp-action="Index">Back</a>
+</form></div>
+@section Scripts { <partial name="_ValidationScriptsPartial" /> }
+
+// ==================== Views/Admin/Index.cshtml ====================
+@model IEnumerable<ServiceRequest>
+@{ ViewData["Title"] = "Admin Dashboard"; }
+<h2>Administrator Dashboard</h2><p class="text-secondary">Review requests and update their status.</p>
+<div class="row g-3 my-2">
+<div class="col-md-4"><div class="stat-card"><span>Total Requests</span><strong>@ViewBag.Total</strong></div></div>
+<div class="col-md-4"><div class="stat-card"><span>Pending</span><strong>@ViewBag.Pending</strong></div></div>
+<div class="col-md-4"><div class="stat-card"><span>Completed</span><strong>@ViewBag.Completed</strong></div></div>
+</div>
+<div class="table-responsive card p-3 mt-3"><table class="table align-middle"><thead><tr><th>ID</th><th>Student ID</th><th>Request</th><th>Category</th><th>Status</th><th>Update</th></tr></thead><tbody>
+@foreach (var r in Model) {
+<tr><td>#@r.Id</td><td>@r.UserId</td><td><strong>@r.Title</strong><br><small>@r.Description</small></td><td>@r.Category</td><td>@r.Status</td><td><form asp-action="UpdateStatus" method="post" class="d-grid gap-1"><input type="hidden" name="id" value="@r.Id" /><select name="status" class="form-select form-select-sm"><option selected="@(r.Status == "Pending")">Pending</option><option selected="@(r.Status == "In Progress")">In Progress</option><option selected="@(r.Status == "Completed")">Completed</option></select><input name="remark" class="form-control form-control-sm" placeholder="Admin remark" value="@r.AdminRemark" /><button class="btn btn-sm btn-primary">Save</button></form></td></tr> }
+@if (!Model.Any()) { <tr><td colspan="6" class="text-center text-secondary">No service requests yet.</td></tr> }
+</tbody></table></div>
+
+// ==================== Views/Home/Error.cshtml ====================
+@{ ViewData["Title"] = "Error"; }
+<div class="alert alert-danger">An unexpected error occurred. Please try again.</div>
+
+// ==================== Views/Home/Index.cshtml ====================
+@{
+    ViewData["Title"] = "Home";
+    var notices = ViewBag.Notices as List<CampusNotice> ?? new();
+}
+<section class="hero p-5 rounded-4 mb-4">
+    <span class="badge text-bg-light mb-3">One portal. Better campus.</span>
+    <h1 class="display-5 fw-bold">Smart Campus Service Portal</h1>
+    <p class="lead col-lg-8">Submit campus service requests, track progress and stay updated with college announcements — all in one place.</p>
+    <a class="btn btn-primary btn-lg me-2" asp-controller="Account" asp-action="Register">Get Started</a>
+    <a class="btn btn-outline-light btn-lg" asp-controller="Account" asp-action="Login">Login</a>
+</section>
+<div class="row g-3 mb-4">
+    <div class="col-md-4"><div class="feature-card"><h5>Service Requests</h5><p>Report maintenance, IT, transport and other campus issues.</p></div></div>
+    <div class="col-md-4"><div class="feature-card"><h5>Track Status</h5><p>Know whether your request is pending, in progress or completed.</p></div></div>
+    <div class="col-md-4"><div class="feature-card"><h5>Campus Notices</h5><p>Read the latest announcements from campus administration.</p></div></div>
+</div>
+<h3 class="mb-3">Latest Notices</h3>
+<div class="row g-3">
+@foreach (var n in notices) {
+    <div class="col-md-6"><div class="card h-100 shadow-sm"><div class="card-body"><h5>@n.Title</h5><p>@n.Message</p><small class="text-secondary">@n.PostedOn.ToLocalTime().ToString("dd MMM yyyy")</small></div></div></div>
+}
+</div>
+
+// ==================== Views/Shared/_Layout.cshtml ====================
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>@ViewData["Title"] - Smart Campus Portal</title>
+<link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+<link rel="stylesheet" href="~/css/site.css" asp-append-version="true" />
+</head>
+<body>
+<nav class="navbar navbar-expand-lg navbar-dark campus-nav">
+    <div class="container">
+        <a class="navbar-brand fw-bold" asp-controller="Home" asp-action="Index">SmartCampus</a>
+        <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#nav"><span class="navbar-toggler-icon"></span></button>
+        <div class="collapse navbar-collapse" id="nav">
+            <div class="navbar-nav ms-auto align-items-lg-center">
+                <a class="nav-link" asp-controller="Home" asp-action="Index">Home</a>
+                @if (Context.Session.GetString("UserRole") == "Student") {
+                    <a class="nav-link" asp-controller="Student" asp-action="Index">Dashboard</a>
+                    <a class="nav-link" asp-controller="Student" asp-action="CreateRequest">New Request</a>
+                    <a class="nav-link" asp-controller="Student" asp-action="MyRequests">My Requests</a>
+                    <a class="nav-link" asp-controller="Student" asp-action="Notices">Notices</a>
+                }
+                @if (Context.Session.GetString("UserRole") == "Admin") {
+                    <a class="nav-link" asp-controller="Admin" asp-action="Index">Admin Dashboard</a>
+                    <a class="nav-link" asp-controller="Admin" asp-action="CreateNotice">Post Notice</a>
+                }
+                @if (Context.Session.GetInt32("UserId") != null) {
+                    <span class="navbar-text text-white-50 mx-lg-2">Hi, @Context.Session.GetString("UserName")</span>
+                    <a class="btn btn-light btn-sm ms-lg-2" asp-controller="Account" asp-action="Logout">Logout</a>
+                } else {
+                    <a class="nav-link" asp-controller="Account" asp-action="Login">Login</a>
+                    <a class="btn btn-light btn-sm ms-lg-2" asp-controller="Account" asp-action="Register">Register</a>
+                }
+            </div>
+        </div>
+    </div>
+</nav>
+<main class="container py-4">
+@if (TempData["Message"] != null) { <div class="alert alert-success">@TempData["Message"]</div> }
+@RenderBody()
+</main>
+<footer class="text-center py-4 text-secondary">© @DateTime.Now.Year Smart Campus Service Portal</footer>
+<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+@await RenderSectionAsync("Scripts", required: false)
+</body>
+</html>
+
+// ==================== Views/Shared/_ValidationScriptsPartial.cshtml ====================
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jquery/3.7.1/jquery.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jquery-validate/1.19.5/jquery.validate.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jquery-validation-unobtrusive/4.0.0/jquery.validate.unobtrusive.min.js"></script>
+
+// ==================== Views/Student/CreateRequest.cshtml ====================
+@model RequestViewModel
+@{ ViewData["Title"] = "New Service Request"; }
+<div class="form-card wide"><h2>Submit Service Request</h2><p class="text-secondary">Describe the issue so campus staff can help.</p>
+<form asp-action="CreateRequest" method="post">
+    <div asp-validation-summary="ModelOnly" class="text-danger"></div>
+    <div class="mb-3"><label asp-for="Title" class="form-label">Request Title</label><input asp-for="Title" class="form-control" placeholder="e.g. Projector not working" /><span asp-validation-for="Title" class="text-danger"></span></div>
+    <div class="mb-3"><label asp-for="Category" class="form-label"></label><select asp-for="Category" class="form-select"><option>Maintenance</option><option>IT Support</option><option>Library</option><option>Transport</option><option>Hostel</option><option>Other</option></select></div>
+    <div class="mb-3"><label asp-for="Description" class="form-label"></label><textarea asp-for="Description" class="form-control" rows="5" placeholder="Explain your request..."></textarea><span asp-validation-for="Description" class="text-danger"></span></div>
+    <button class="btn btn-primary">Submit Request</button> <a class="btn btn-outline-secondary" asp-action="Index">Cancel</a>
+</form></div>
+@section Scripts { <partial name="_ValidationScriptsPartial" /> }
+
+// ==================== Views/Student/Index.cshtml ====================
+@{ ViewData["Title"] = "Student Dashboard"; }
+<h2 class="mb-1">Student Dashboard</h2><p class="text-secondary">Welcome, @Context.Session.GetString("UserName").</p>
+<div class="row g-3 my-2">
+    <div class="col-md-4"><div class="stat-card"><span>Total Requests</span><strong>@ViewBag.Total</strong></div></div>
+    <div class="col-md-4"><div class="stat-card"><span>Pending Requests</span><strong>@ViewBag.Pending</strong></div></div>
+    <div class="col-md-4"><div class="stat-card"><span>Completed Requests</span><strong>@ViewBag.Completed</strong></div></div>
+</div>
+<div class="row g-3 mt-2">
+    <div class="col-md-6"><div class="feature-card"><h5>Need campus assistance?</h5><p>Submit a new complaint or service request.</p><a class="btn btn-primary" asp-action="CreateRequest">Create Request</a></div></div>
+    <div class="col-md-6"><div class="feature-card"><h5>Track your requests</h5><p>Check updates and administrator remarks.</p><a class="btn btn-outline-primary" asp-action="MyRequests">View My Requests</a></div></div>
+</div>
+
+// ==================== Views/Student/MyRequests.cshtml ====================
+@model IEnumerable<ServiceRequest>
+@{ ViewData["Title"] = "My Requests"; }
+<div class="d-flex justify-content-between align-items-center mb-3"><div><h2>My Service Requests</h2><p class="text-secondary mb-0">Track the progress of your submissions.</p></div><a class="btn btn-primary" asp-action="CreateRequest">New Request</a></div>
+<div class="table-responsive card p-3"><table class="table align-middle"><thead><tr><th>ID</th><th>Title</th><th>Category</th><th>Date</th><th>Status</th><th>Admin Remark</th></tr></thead><tbody>
+@foreach (var r in Model) {
+<tr><td>#@r.Id</td><td>@r.Title</td><td>@r.Category</td><td>@r.CreatedOn.ToLocalTime().ToString("dd MMM yyyy")</td><td><span class="status">@r.Status</span></td><td>@(r.AdminRemark ?? "-")</td></tr> }
+@if (!Model.Any()) { <tr><td colspan="6" class="text-center text-secondary">No requests submitted yet.</td></tr> }
+</tbody></table></div>
+
+// ==================== Views/Student/Notices.cshtml ====================
+@model IEnumerable<CampusNotice>
+@{ ViewData["Title"] = "Campus Notices"; }
+<h2>Campus Notices</h2><p class="text-secondary">Announcements from campus administration.</p>
+@foreach (var n in Model) { <div class="card shadow-sm mb-3"><div class="card-body"><h5>@n.Title</h5><p>@n.Message</p><small class="text-secondary">@n.PostedOn.ToLocalTime().ToString("dd MMM yyyy, hh:mm tt")</small></div></div> }
+
+// ==================== Views/_ViewImports.cshtml ====================
+@using SmartCampusPortal
+@using SmartCampusPortal.Models
+@addTagHelper *, Microsoft.AspNetCore.Mvc.TagHelpers
+
+// ==================== Views/_ViewStart.cshtml ====================
+@{
+    Layout = "_Layout";
+}
